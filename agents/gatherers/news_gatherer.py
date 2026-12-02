@@ -19,6 +19,7 @@ from dateutil import parser as date_parser
 
 from ..base import BaseGatherer, CollectedItem, deduplicate_items, step_label_for_url
 from ..llm_client import AnthropicClient
+from .arxiv_oai import ArxivOAIHarvester
 from .link_follower import LinkFollower
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,26 @@ class NewsGatherer(BaseGatherer):
         all_articles.extend(rss_articles)
         logger.info(f"Collected {len(rss_articles)} articles from RSS")
 
+        # arXiv API-query lines in rss_feeds.txt are 403-blocked at arXiv's edge
+        # (since ~Nov 2026; verified from multiple egresses). When RSS produced no
+        # arXiv-hosted items, run the OAI-PMH date-scoped fallback so targeted
+        # arXiv coverage does not silently vanish for the day.
+        arxiv_rss_count = sum(
+            1 for a in rss_articles
+            if 'arxiv' in (a.metadata.get('feed_url', '') + ' ' + (a.url or '')).lower()
+        )
+        if arxiv_rss_count == 0:
+            logger.info("RSS yielded no arXiv items; trying OAI-PMH fallback for %s", self.coverage_date)
+            loop = asyncio.get_event_loop()
+            with self.time_step('news', 'arXiv OAI fallback') as step:
+                oai_items = await loop.run_in_executor(None, self._collect_arxiv_oai)
+                step.items = len(oai_items)
+            if oai_items:
+                all_articles.extend(oai_items)
+                logger.info(f"arXiv OAI fallback added {len(oai_items)} items")
+        else:
+            logger.info(f"RSS carried {arxiv_rss_count} arXiv items; skipping OAI fallback")
+
         # Phase 2: Extract linked articles from social posts
         if social_posts:
             logger.info(f"Processing {len(social_posts)} social posts for linked articles")
@@ -184,6 +205,102 @@ class NewsGatherer(BaseGatherer):
             await asyncio.sleep(1.6)
 
         return articles
+
+    # arXiv targeted-search fallback via OAI-PMH (2026-12-02).
+    #
+    # export.arxiv.org/api/query is 403-blocked at arXiv's edge (verified from
+    # multiple egresses and UAs; arXiv tightened bot detection since early 2026),
+    # so the targeted API query lines in rss_feeds.txt return nothing. The OAI-PMH
+    # endpoint (oaipmh.arxiv.org/oai) still works and supports date-based queries.
+    # rss.arxiv.org category feeds also work but only carry the CURRENT day's
+    # items, while news filters to the coverage date (yesterday) - so they cannot
+    # replace the dated targeted queries.
+    ARXIV_OAI_CATEGORIES = ("cs.AI", "cs.LG", "cs.SE", "cs.CL")
+    # Keep only papers whose title/abstract carry Hermes-ecosystem intent, mirroring
+    # the keyword pre-filter the analyzer applies. This is deliberately broad: the
+    # LLM relevance gate rejects false positives.
+    ARXIV_OAI_KEYWORDS = (
+        "hermes", "nous research", "nousresearch", "agent", "self-improving",
+        "local-first", "local first", "mcp", "model context protocol",
+        "tool use", "tool-use", "desktop", "gui", "orchestration", "memory",
+    )
+    ARXIV_OAI_MAX_ITEMS = 15
+
+    def _collect_arxiv_oai(self) -> List[CollectedItem]:
+        """Fallback arXiv collection: OAI-PMH harvest scoped to the report date,
+        filtered by Hermes-relevant keywords.
+
+        Only invoked when the RSS path yielded zero arXiv-hosted items (the API
+        query lines are blocked). Safe to run every day: one date-scoped harvest,
+        keyword-filtered, capped.
+
+        Date semantics (verified 2026-12-02): arXiv announces ~8PM ET (01:00 UTC
+        next day), so a paper SUBMITTED on coverage date D carries OAI datestamp
+        D+1. The research gatherer therefore queries OAI with `report_date`, and
+        the item's true publication date is the v1 version date (the submission
+        date), which falls inside the coverage window.
+        """
+        try:
+            harvester = ArxivOAIHarvester(list(self.ARXIV_OAI_CATEGORIES))
+            papers = harvester.harvest_date(self.report_date, self.report_date)
+            if not papers:
+                logger.info("arXiv OAI fallback: no papers for %s", self.report_date)
+                return []
+            if not harvester.last_harvest_complete:
+                logger.warning(
+                    "arXiv OAI fallback INCOMPLETE for %s (%s); returning a floor",
+                    self.report_date, ", ".join(harvester.incomplete_archives),
+                )
+        except Exception as e:
+            logger.error(f"arXiv OAI fallback failed: {e}")
+            return []
+
+        items = []
+        for paper in papers:
+            haystack = f"{paper.get('title', '')} {paper.get('abstract', '')}".lower()
+            if not any(kw in haystack for kw in self.ARXIV_OAI_KEYWORDS):
+                continue
+            arxiv_id = paper.get("arxiv_id", "")
+            title = (paper.get("title") or "No Title").replace("\n", " ").strip()
+            abstract = (paper.get("abstract") or "").replace("\n", " ").strip()
+            # v1 version date = submission date = the day's real publication date.
+            versions = paper.get("versions") or []
+            submitted_str = versions[0].get("date", "") if versions else ""
+            try:
+                pub_dt = date_parser.parse(submitted_str)
+            except (TypeError, ValueError):
+                try:
+                    pub_dt = datetime.strptime(paper.get("datestamp", ""), "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    pub_dt = datetime.now()
+            # arXiv version dates carry a GMT tz; start_time/end_time are naive,
+            # so strip tzinfo to make the comparison valid.
+            if getattr(pub_dt, "tzinfo", None) is not None:
+                pub_dt = pub_dt.replace(tzinfo=None)
+            if not self.is_in_date_range(pub_dt):
+                continue
+            items.append(CollectedItem(
+                id=self.generate_id(arxiv_id),
+                title=title,
+                content=abstract,
+                url=f"https://arxiv.org/abs/{arxiv_id}",
+                author=paper.get("authors", ""),
+                published=pub_dt.isoformat(),
+                source="arXiv (OAI fallback)",
+                source_type="arxiv",
+                tags=[paper.get("categories", "cs.AI").split()[0]],
+                metadata={
+                    "feed_url": "oaipmh.arxiv.org/oai",
+                    "arxiv_id": arxiv_id,
+                    "category": paper.get("categories", ""),
+                },
+                keywords=self.extract_keywords(f"{title} {abstract}"),
+            ))
+            if len(items) >= self.ARXIV_OAI_MAX_ITEMS:
+                break
+
+        logger.info(f"arXiv OAI fallback: kept {len(items)}/{len(papers)} Hermes-relevant papers")
+        return items
 
     def _is_reddit_empty_throttle(self, feed_url: str, status_code, parsed) -> bool:
         """Reddit's anonymous throttle can serve HTTP 200 with an EMPTY feed body
