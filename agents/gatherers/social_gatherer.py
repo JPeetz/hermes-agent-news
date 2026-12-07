@@ -214,6 +214,48 @@ class SocialGatherer(BaseGatherer):
             logger.warning(f"Could not fetch TwitterAPI.io balance: {e}")
         return None
 
+    def _twitter_search_get(self, params: Dict[str, Any], headers: Dict[str, str]) -> requests.Response:
+        """GET advanced_search with bounded retry on transient provider failures.
+
+        TwitterAPI.io has intermittent 5xx/429 blips (observed 2026-12-07:
+        advanced_search returned 503 while the balance endpoint stayed healthy).
+        A single transient error used to zero the entire Twitter leg for the day.
+        Retry 429/5xx and transport errors with capped exponential backoff
+        (~3s, 6s, 12s, 24s, 45s => ~90s retry window).
+        """
+        max_attempts = 5
+        base_delay = 3.0
+        max_delay = 45.0
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = requests.get(
+                    f"{TWITTERAPI_IO_BASE}/twitter/tweet/advanced_search",
+                    params=params,
+                    headers=headers,
+                    timeout=30,
+                )
+                if response.status_code == 429 or response.status_code >= 500:
+                    if attempt == max_attempts:
+                        return response
+                    delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
+                    logger.warning(
+                        f"TwitterAPI.io advanced_search HTTP {response.status_code} "
+                        f"(attempt {attempt}/{max_attempts}); retrying in {delay:.0f}s"
+                    )
+                    time.sleep(delay)
+                    continue
+                return response
+            except requests.RequestException as e:
+                if attempt == max_attempts:
+                    raise
+                delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
+                logger.warning(
+                    f"TwitterAPI.io advanced_search transport error: {e} "
+                    f"(attempt {attempt}/{max_attempts}); retrying in {delay:.0f}s"
+                )
+                time.sleep(delay)
+        raise RuntimeError("_twitter_search_get exhausted retries")  # pragma: no cover
+
     def _twitter_search(self, usernames: List[str]) -> List[CollectedItem]:
         """Use Twitter advanced search to collect from multiple users."""
         all_tweets = []
@@ -258,12 +300,7 @@ class SocialGatherer(BaseGatherer):
                         if cursor:
                             params["cursor"] = cursor
 
-                        response = requests.get(
-                            f"{TWITTERAPI_IO_BASE}/twitter/tweet/advanced_search",
-                            params=params,
-                            headers=headers,
-                            timeout=30
-                        )
+                        response = self._twitter_search_get(params, headers)
                         response.raise_for_status()
                         self._twitter_calls += 1
                         data = response.json()
