@@ -5,7 +5,7 @@ services:
     build: .
     container_name: ai-news-aggregator
     ports:
-      - "7100:80"
+      - "127.0.0.1:7100:80"
     volumes:
       - ./config:/app/config
       - ./data:/app/data
