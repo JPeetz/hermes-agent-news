@@ -204,6 +204,7 @@ def _transient_retry_reason(error: Exception) -> Optional[str]:
         AssertionError,  # bare assert from httpcore/h11 when a connection dies mid-connect
         anthropic.APITimeoutError,
         anthropic.APIConnectionError,
+        EmptyTextResponseError,
     )
     if isinstance(error, retryable_types):
         return type(error).__name__
@@ -222,6 +223,32 @@ def _transient_retry_reason(error: Exception) -> Optional[str]:
         return f"http_{status_code}"
 
     return None
+
+
+def _maybe_raise_empty_text_response(response: Any, kwargs: Dict[str, Any]) -> None:
+    """Raise ``EmptyTextResponseError`` when a thinking call yielded no text.
+
+    Degenerate completion check for the transport retry loop. A response that
+    consumed output tokens but produced zero text blocks is not an answer --
+    adaptive-thinking models (GLM-5.3-Flash via OpenRouter) can burn the whole
+    budget on reasoning and emit nothing visible, which silently empties the
+    caller's parsed JSON (category_summary == "" -> publish gate fails ->
+    newsletter skipped). Refusals are excluded: ``stop_reason == \"refusal\"``
+    is a deliberate decline and retrying it just burns budget.
+    """
+    if getattr(response, "stop_reason", None) == "refusal":
+        return
+    usage = getattr(response, "usage", None)
+    output_tokens = getattr(usage, "output_tokens", 0) or 0
+    if output_tokens <= 0:
+        return
+    content = getattr(response, "content", None) or []
+    for block in content:
+        if getattr(block, "type", None) == "text" and getattr(block, "text", "").strip():
+            return
+    raise EmptyTextResponseError(
+        f"response consumed {output_tokens} output tokens but contained no text blocks"
+    )
 
 
 class _RateLimiter:
@@ -350,6 +377,20 @@ _OPENAI_FINISH_TO_STOP = {
     "length": "max_tokens",
     "content_filter": "refusal",
 }
+
+
+class EmptyTextResponseError(RuntimeError):
+    """A thinking call completed with output tokens but ZERO text blocks.
+
+    Adaptive-thinking models (GLM-5.3-Flash via OpenRouter) occasionally spend
+    the entire output budget on reasoning and emit no visible text -- on
+    2026-12-11 research_analyzer.reduce_rank returned 4,454 output tokens,
+    thinking_blocks=1, text_blocks=0. Downstream, ``content=""`` parses to an
+    empty dict and the category_summary silently comes out empty, which trips
+    the publish gate and skips the newsletter. This class is a *retryable*
+    transient so the transport layer gives the provider another draw before
+    the caller degrades.
+    """
 
 
 class OpenRouterStreamError(RuntimeError):
@@ -1842,6 +1883,14 @@ class AsyncAnthropicClient:
                 response = await self._create_message(
                     request_context=request_context, **kwargs
                 )
+                # Adaptive-thinking responses can complete with output tokens
+                # but ZERO text blocks (GLM-5.3-Flash via OpenRouter, 2026-12-11
+                # research_analyzer.reduce_rank: 4,454 output tokens, all
+                # thinking). That is a degenerate completion, not an answer --
+                # it silently yields an empty category_summary and trips the
+                # publish gate. Retry it as a transient so the provider gets
+                # another draw; only on exhaustion does the caller degrade.
+                _maybe_raise_empty_text_response(response, kwargs)
             except asyncio.CancelledError:
                 # Cancellation is not a provider failure; never retry it.
                 raise

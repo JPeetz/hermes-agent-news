@@ -1537,6 +1537,20 @@ Every entry needs a nonempty summary and reasoning and a numeric score 0-100.
                 ),
                 where=f"{self.category} reduce",
             )
+            if not ranking_result.get('category_summary'):
+                # A completed-but-empty reduce (provider returned only thinking
+                # blocks, or the parse produced nothing) must travel with the
+                # data as a degradation, exactly like the exception path below.
+                # Otherwise an empty summary looks like a quiet day instead of
+                # a failure, and the publish gate's placeholder check has no
+                # companion signal in the report itself.
+                reduce_degradations.append(
+                    f"reduce_rank returned no category_summary (empty/degenerate "
+                    f"provider response); summary is a placeholder"
+                )
+                ranking_result['category_summary'] = (
+                    "Analysis complete. Top items selected by score."
+                )
             if response.stop_reason == "max_tokens" and ranking_result.get('category_summary'):
                 ranking_result['category_summary'] = self._sanitize_truncated_summary(
                     ranking_result['category_summary']
