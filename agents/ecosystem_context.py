@@ -91,6 +91,15 @@ class EcosystemContextManager:
     # Max models per provider to keep prompt size reasonable
     MAX_MODELS_PER_PROVIDER = 15
 
+    # Provider names the LLM may emit (prompts.yaml ecosystem_enrichment instructs
+    # "nous-research") mapped to canonical TRACKED_PROVIDERS keys. Without this
+    # alias, every Hermes release found by enrichment is silently dropped at the
+    # `provider not in self.TRACKED_PROVIDERS` gate.
+    PROVIDER_ALIASES = {
+        'nous-research': 'nousresearch',
+        'nous': 'nousresearch',
+    }
+
     def __init__(self, config_dir: Path, prompt_accessor: Optional['PromptAccessor'] = None):
         """
         Initialize the ecosystem context manager.
@@ -798,20 +807,37 @@ IMPORTANT:
         # Group new releases by provider
         additions = {}  # provider -> list of (model_name, ga_date)
         for release in new_releases:
-            provider = release.get('provider', '').lower()
-            model_name = release.get('model_name', '')
-            ga_date = release.get('ga_date', coverage_date.isoformat())
+            # Isolate per-release: a single malformed entry must never abort
+            # the whole batch (previously a null ga_date TypeError killed every
+            # other valid release in the same response).
+            try:
+                provider = (release.get('provider') or '').lower().strip()
+                provider = self.PROVIDER_ALIASES.get(provider, provider)
+                model_name = (release.get('model_name') or '').strip()
+                ga_date = (release.get('ga_date') or '').strip()
 
-            # Validate LLM-supplied scalars before they are spliced into YAML (CWE-116).
-            if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._+/() \-]{0,63}$', model_name):
-                logger.warning(f"Skipping release with invalid model_name: {model_name!r}")
-                continue
-            if not re.match(r'^\d{4}-\d{2}-\d{2}$', ga_date):
-                logger.warning(f"Skipping release {model_name!r} with invalid ga_date: {ga_date!r}")
-                continue
+                # Validate LLM-supplied scalars before they are spliced into YAML (CWE-116).
+                if not model_name:
+                    logger.warning(f"Skipping release with missing model_name: {release!r}")
+                    continue
+                if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._+/() \-]{0,63}$', model_name):
+                    logger.warning(f"Skipping release with invalid model_name: {model_name!r}")
+                    continue
+                if not ga_date:
+                    # The LLM leaves ga_date null rather than guess an unknown
+                    # release date — respect that, skip only this entry (do not
+                    # fabricate a date from coverage_date).
+                    logger.warning(f"Skipping release {model_name!r} with unknown ga_date (null)")
+                    continue
+                if not re.match(r'^\d{4}-\d{2}-\d{2}$', ga_date):
+                    logger.warning(f"Skipping release {model_name!r} with invalid ga_date: {ga_date!r}")
+                    continue
 
-            if provider not in self.TRACKED_PROVIDERS:
-                logger.debug(f"Skipping unknown provider: {provider}")
+                if provider not in self.TRACKED_PROVIDERS:
+                    logger.debug(f"Skipping unknown provider: {provider}")
+                    continue
+            except Exception as e:
+                logger.warning(f"Skipping malformed release entry {release!r}: {e}")
                 continue
 
             if provider in self.releases and model_name in self.releases[provider]:
