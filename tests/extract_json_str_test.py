@@ -254,5 +254,71 @@ class EmbeddedQuoteTest(unittest.TestCase):
         self.assertEqual(parsed["quote"], 'he said "hi" loudly')
 
 
+class UnquotedKeyTest(unittest.TestCase):
+    """Object keys the model emitted without double quotes must be repaired.
+
+    GLM-5.3-Flash on link enrichment periodically returns
+    ``{enriched_text: "...", links: [...]}`` with bare keys. Strict
+    json.loads rejects the first bare key with "Expecting property name
+    enclosed in double quotes" (seen 2026-11-27, 12-08, 12-10, 12-14),
+    dumping the whole reply to the regex fallback, which rescues the text
+    but drops the ``links`` array. The extractor must quote bare keys —
+    string-aware, so a ``{`` or ``,`` inside a string value never opens a
+    key position, and already-valid JSON is returned byte-identical.
+    """
+
+    def setUp(self):
+        self.extract = _load_extract_json_str()
+
+    def test_bare_keys_top_level(self):
+        raw = '{enriched_text: "Two labs shipped", links: [{"phrase": "x", "item_id": "y", "category": "news"}]}'
+        parsed = json.loads(self.extract(raw))
+        self.assertEqual(parsed["enriched_text"], "Two labs shipped")
+        self.assertEqual(parsed["links"][0]["phrase"], "x")
+
+    def test_bare_keys_inside_json_fence(self):
+        raw = '```json\n{enriched_text: "hello", links: []}\n```'
+        self.assertEqual(
+            json.loads(self.extract(raw)),
+            {"enriched_text": "hello", "links": []},
+        )
+
+    def test_mixed_quoted_and_bare_keys(self):
+        raw = '{"enriched_text": "a", links: [{"phrase": "p", "item_id": "i", "category": "news"}], "count": 2}'
+        parsed = json.loads(self.extract(raw))
+        self.assertEqual(parsed["enriched_text"], "a")
+        self.assertEqual(parsed["count"], 2)
+        self.assertEqual(parsed["links"][0]["category"], "news")
+
+    def test_string_value_with_brace_and_comma_is_untouched(self):
+        # A `{` or `,` inside a STRING must not trigger key quoting.
+        raw = '{"text": "look {not_a_key: value} and , here", "links": []}'
+        parsed = json.loads(self.extract(raw))
+        self.assertEqual(parsed["text"], "look {not_a_key: value} and , here")
+
+    def test_bare_key_with_whitespace_around_colon(self):
+        raw = '{enriched_text : "spaced", links : []}'
+        parsed = json.loads(self.extract(raw))
+        self.assertEqual(parsed["enriched_text"], "spaced")
+        self.assertEqual(parsed["links"], [])
+
+    def test_nested_bare_keys(self):
+        raw = '{"outer": {inner_key: "v", arr: [{deep: 1}]}}'
+        parsed = json.loads(self.extract(raw))
+        self.assertEqual(parsed["outer"]["inner_key"], "v")
+        self.assertEqual(parsed["outer"]["arr"][0]["deep"], 1)
+
+    def test_valid_json_is_byte_identical(self):
+        raw = '{"a": [1, 2], "b": {"c": "d"}, "e": "x {y: z}, w"}'
+        self.assertEqual(self.extract(raw), raw)
+
+    def test_bare_key_reply_with_control_chars(self):
+        # Raw newline inside a value + a bare key in the same reply.
+        raw = '{"summary": "line1' + chr(10) + 'line2", links: []}'
+        parsed = json.loads(self.extract(raw))
+        self.assertEqual(parsed["summary"], "line1\nline2")
+        self.assertEqual(parsed["links"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

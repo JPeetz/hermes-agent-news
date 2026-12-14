@@ -268,7 +268,81 @@ def extract_json_str(
     if end is None:
         end = len(content)
 
-    return _escape_control_chars_in_strings(content[:end])
+    def _quote_unquoted_keys(text: str) -> str:
+        """Quote object keys the model emitted without double quotes.
+
+        Some models (GLM-5.3-Flash on link enrichment, seen 2026-11-27,
+        12-08, 12-10, 12-14) return ``{enriched_text: "...", links: [...]}``
+        with bare keys. Strict json.loads rejects the first bare key with
+        "Expecting property name enclosed in double quotes", dumping the
+        whole reply to the regex fallback, which rescues the text but drops
+        the ``links`` array. The walk is string-aware, so a ``{`` or ``,``
+        inside a string value never opens a key position, and already-valid
+        JSON is returned byte-identical.
+        """
+        if not text:
+            return text
+        out: List[str] = []
+        in_string = False
+        escape_next = False
+        at_key_pos = False  # outside a string, just after { or , (ws allowed)
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if escape_next:
+                out.append(ch)
+                escape_next = False
+                i += 1
+                continue
+            if in_string:
+                out.append(ch)
+                if ch == '\\':
+                    escape_next = True
+                elif ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == '"':
+                in_string = True
+                at_key_pos = False
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '{' or ch == ',':
+                at_key_pos = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch in ' \t\r\n':
+                out.append(ch)
+                i += 1
+                continue
+            if at_key_pos and (ch.isalpha() or ch == '_'):
+                # Scan the identifier; it is a key only if followed by ':'
+                j = i
+                while j < n and (text[j].isalnum() or text[j] == '_'):
+                    j += 1
+                k = j
+                while k < n and text[k] in ' \t\r\n':
+                    k += 1
+                if k < n and text[k] == ':':
+                    out.append('"')
+                    out.append(text[i:j])
+                    out.append('"')
+                    i = j
+                    at_key_pos = False
+                    continue
+                at_key_pos = False
+                out.append(ch)
+                i += 1
+                continue
+            at_key_pos = False
+            out.append(ch)
+            i += 1
+        return ''.join(out)
+
+    return _quote_unquoted_keys(_escape_control_chars_in_strings(content[:end]))
 
 
 @dataclass
