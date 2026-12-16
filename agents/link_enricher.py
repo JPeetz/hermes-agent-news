@@ -538,11 +538,37 @@ Remember: The anchor MUST be #item-ID (with item- prefix). Link actions, not ent
         has_incomplete_link = bool(re.search(r'\[[^\]]*$', enriched))
         is_too_short = len(enriched) < len(text) * 0.5
 
-        if open_brackets == close_brackets and not has_incomplete_link and not is_too_short:
+        # Reject JS method-chain code (2026-12-16: the model emitted
+        # "enriched_text": "...".replace("phrase", "[link](...)").replace(...)
+        # -- a JavaScript expression, not a literal string. json.loads rejects
+        # the `.` after the closing quote, then the regex fallback matched
+        # THROUGH the chain because the escaped quotes inside the .replace()
+        # args look like JSON escapes, and the recovered "text" passed the
+        # brackets/length checks. The published topic description ended with
+        # `agent.".replace("Oh My Hermes Desktop 1.3.4` -- code on the page.
+        # A method call is always `<nonalnum>.<ident>(`, e.g. `".replace(` or
+        # `).replace(`; prose never has a bare `.method(` after a quote/paren,
+        # while "Dr. Smith (" and "U.S. (" are safe because the dot follows an
+        # alphanumeric. Reject -> degrade to original text / escalate, never
+        # publish code.)
+        has_method_chain = bool(
+            re.search(r'[^A-Za-z0-9]\.[A-Za-z_]\w*\s*\(', enriched)
+        )
+
+        if (
+            open_brackets == close_brackets
+            and not has_incomplete_link
+            and not is_too_short
+            and not has_method_chain
+        ):
             logger.info(f"  {context_name}: recovered enriched text via validated regex fallback")
             return enriched
 
-        logger.warning(f"  {context_name}: regex extraction failed validation (brackets={open_brackets}/{close_brackets}, incomplete={has_incomplete_link}, short={is_too_short})")
+        logger.warning(
+            f"  {context_name}: regex extraction failed validation "
+            f"(brackets={open_brackets}/{close_brackets}, incomplete={has_incomplete_link}, "
+            f"short={is_too_short}, method_chain={has_method_chain})"
+        )
         return None
 
     def _markdown_links_to_html(self, text: str) -> str:

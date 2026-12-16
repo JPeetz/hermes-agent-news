@@ -115,6 +115,25 @@ REGEX_RECOVERABLE = (
     '{"enriched_text": ' + json.dumps(ENRICHED_TEXT) + ', "links": [ , ] }'
 )
 
+# JS expression as the JSON value (2026-12-16 incident): the model emitted
+# `"enriched_text": "...".replace("phrase", "[link](...)").replace(...)` — a
+# method-chain expression, not a literal string. json.loads rejects the `.`
+# after the closing quote, then the regex fallback matches THROUGH the chain
+# because the escaped quotes inside .replace() args look like JSON escapes.
+# The recovered text is long, balanced and has no incomplete link, so it used
+# to pass validation and the code was PUBLISHED as the topic description
+# (ended `agent.".replace("Oh My Hermes Desktop 1.3.4`). The fallback must
+# reject the method-chain smell and let the escalation/clean degradation run.
+JS_METHOD_CHAIN_AS_VALUE = (
+    '{"enriched_text": "Two labs shipped competing agent frameworks and the '
+    'thread argued about benchmarks all day.".replace("shipped competing agent '
+    'frameworks", "[shipped competing agent frameworks]'
+    '(/?date=2026-09-04&category=news#item-abc123def456)").replace('
+    '"argued about benchmarks", "[argued about benchmarks]'
+    '(/?date=2026-09-04&category=news#item-abc123def456)"), "links": ['
+    '{"phrase": "shipped competing agent frameworks", "item_id": "abc123def456", "category": "news"}]}'
+)
+
 
 class _FakeAsyncClient:
     """Records every call and replays a scripted response (or raises)."""
@@ -294,6 +313,42 @@ class LinkEnricherEscalationTest(unittest.TestCase):
                 for line in logs.output),
             f"recovery must say so; got {logs.output}",
         )
+
+    def test_a_js_method_chain_reply_is_rejected_not_published(self):
+        """2026-12-16: `"...".replace(...).replace(...)` as the JSON value.
+
+        The regex fallback used to match THROUGH the chain (escaped quotes in
+        the .replace() args look like JSON escapes), and the recovered code
+        passed the old brackets/length validation, so the raw method-chain
+        text was published as a topic description. It must now be rejected so
+        the run escalates (and, out of profiles, degrades to the clean
+        original text) instead of publishing code.
+        """
+        client, enricher, text = _run([
+            _response(JS_METHOD_CHAIN_AS_VALUE),
+            _response(VALID_PAYLOAD),
+        ])
+
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(
+            client.profiles, [ThinkingLevel.STANDARD, ThinkingLevel.QUICK]
+        )
+        self.assertEqual(text, ENRICHED_TEXT)
+        self.assertEqual(enricher.degradations, [])
+
+    def test_js_method_chain_everywhere_degrades_to_clean_original(self):
+        """Out of profiles, the code shape must NOT be the published answer."""
+        client, enricher, text = _run([
+            _response(JS_METHOD_CHAIN_AS_VALUE),
+            _response(JS_METHOD_CHAIN_AS_VALUE),
+        ])
+
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(text, ORIGINAL_TEXT)
+        self.assertEqual(
+            enricher.degradations, [f"{CONTEXT}: unparseable enrichment response"]
+        )
+        self.assertNotIn(".replace(", text)
 
     def test_a_recoverable_reply_is_not_lost_to_a_later_truncation(self):
         """The regression this ordering exists to prevent.

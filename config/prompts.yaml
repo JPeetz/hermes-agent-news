@@ -427,6 +427,14 @@ post_processing:
       "links": [{"phrase": "the linked phrase", "item_id": "actualItemId", "category": "news"}]
     }
 
+    CRITICAL OUTPUT RULES:
+    - "enriched_text" MUST be a literal JSON string value: write the full final
+      text out, with the links already inline.
+    - NEVER emit code, method calls, or expressions as the value (no
+      .replace(), .concat(), .join(), template literals, or any JavaScript).
+    - The output is parsed as JSON, never executed. Do not try to save tokens
+      by describing a transformation; spell out the complete enriched text.
+
   ecosystem_enrichment: |
     You are a Hermes release analyst. Review today's items and identify any NEW Hermes Agent/Desktop releases to track.
 
